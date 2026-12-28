@@ -1,0 +1,26 @@
+[project]
+name = "stateful-llm-guided-black-box-fuzzer-for-free5gc"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "haochenq-moss", email = "haochenqin899@163.com" }
+]
+requires-python = ">=3.12"
+dependencies = []
+
+[project.scripts]
+stateful-llm-guided-black-box-fuzzer-for-free5gc = "stateful_llm_guided_black_box_fuzzer_for_free5gc:main"
+stateful-llm-fuzzer-analyze = "stateful_llm_guided_black_box_fuzzer_for_free5gc.analyze_results:main"
+
+[project.optional-dependencies]
+analysis = ["matplotlib>=3.8"]
+
+[build-system]
+requires = ["uv_build>=0.12.5,<0.13.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
