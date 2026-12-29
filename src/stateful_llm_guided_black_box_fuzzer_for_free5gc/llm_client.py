@@ -1,9 +1,9 @@
 """
-Local Ollama HTTP client and prompt templates for structured 5G N1/NAS
-sequence synthesis (`explore`) and cause-code-driven minimal repair (`refine`).
+LLM HTTP clients and prompt templates for NAS seed generation.
 
-Supports local reasoning and instruction models such as `deepseek-r1:14b`
-and `qwen3:14b` via Ollama's structured JSON output (`format=schema`).
+The white-box pipeline (`whitebox/seeds.py`) uses the `*_seed_*` prompt
+builders with either `ollama_generate` or the hosted `deepseek_generate`.
+`OllamaClient` and the sequence prompts belong to the legacy black-box runner.
 """
 
 from __future__ import annotations
@@ -248,6 +248,160 @@ class OllamaClient:
         raise OllamaClientError(
             f"Ollama call failed after {self.max_retries} attempts for model={model!r}: {last_exc}"
         ) from last_exc
+
+
+DEFAULT_DEEPSEEK_URL = "https://api.deepseek.com"
+SEED_PROMPT_VERSION = "nas-seed-v2"
+
+HeaderTransportFn = Callable[[str, Optional[bytes], Dict[str, str], float], bytes]
+
+
+def _header_http_transport(
+    url: str, body: Optional[bytes], headers: Dict[str, str], timeout_sec: float
+) -> bytes:
+    req = urllib.request.Request(url=url, data=body, headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+        return resp.read()
+
+
+def deepseek_generate(
+    prompt: str,
+    *,
+    model: str,
+    temperature: float,
+    api_key: str,
+    base_url: str = DEFAULT_DEEPSEEK_URL,
+    timeout_sec: float = 180.0,
+    max_tokens: int = 8000,
+    transport: HeaderTransportFn = _header_http_transport,
+) -> Tuple[str, Dict[str, Any]]:
+    """One DeepSeek chat completion in JSON mode; returns `(text, metadata)`."""
+    body = json.dumps(
+        {
+            "model": model,
+            "messages": [{"role": "user", "content": prompt}],
+            "response_format": {"type": "json_object"},
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+            "stream": False,
+        }
+    ).encode("utf-8")
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {api_key}",
+    }
+    start = time.perf_counter()
+    envelope = json.loads(
+        transport(f"{base_url.rstrip('/')}/chat/completions", body, headers, timeout_sec)
+    )
+    latency = time.perf_counter() - start
+    choice = envelope["choices"][0]
+    return choice["message"].get("content") or "", {
+        "latency_sec": round(latency, 3),
+        "response_model": envelope.get("model"),
+        "system_fingerprint": envelope.get("system_fingerprint"),
+        "model_digest": None,
+        "finish_reason": choice.get("finish_reason"),
+        "usage": envelope.get("usage"),
+        "seed_supported": False,
+    }
+
+
+def ollama_generate(
+    prompt: str,
+    *,
+    model: str,
+    temperature: float,
+    seed: Optional[int],
+    schema: Dict[str, Any],
+    base_url: str = DEFAULT_OLLAMA_URL,
+    timeout_sec: float = 600.0,
+    transport: HeaderTransportFn = _header_http_transport,
+) -> Tuple[str, Dict[str, Any]]:
+    """One Ollama generation with a JSON schema; records the local model digest."""
+    base = base_url.rstrip("/")
+    headers = {"Content-Type": "application/json"}
+    tags = json.loads(transport(f"{base}/api/tags", None, headers, timeout_sec))
+    digest = next(
+        (m.get("digest") for m in tags.get("models", []) if m.get("name") == model),
+        None,
+    )
+    options: Dict[str, Any] = {"temperature": temperature}
+    if seed is not None:
+        options["seed"] = seed
+    body = json.dumps(
+        {
+            "model": model,
+            "prompt": prompt,
+            "stream": False,
+            "format": schema,
+            "options": options,
+        }
+    ).encode("utf-8")
+    start = time.perf_counter()
+    envelope = json.loads(transport(f"{base}/api/generate", body, headers, timeout_sec))
+    latency = time.perf_counter() - start
+    return envelope.get("response") or "", {
+        "latency_sec": round(latency, 3),
+        "response_model": envelope.get("model"),
+        "system_fingerprint": None,
+        "model_digest": digest,
+        "finish_reason": envelope.get("done_reason"),
+        "usage": {
+            "prompt_tokens": envelope.get("prompt_eval_count"),
+            "completion_tokens": envelope.get("eval_count"),
+        },
+        "seed_supported": True,
+    }
+
+
+def _seed_prompt_context(spec_snippet: str, interface: str) -> str:
+    spec = spec_snippet.strip()
+    spec_block = f"3GPP TS 24.501 notes:\n{spec}\n\n" if spec else ""
+    return f"{spec_block}{interface.strip()}\n\n"
+
+
+def build_seed_explore_prompt(
+    *,
+    count: int,
+    interface: str,
+    spec_snippet: str,
+    existing_inputs: Sequence[str],
+    uncovered_functions: Sequence[str] = (),
+) -> str:
+    """`Explore`: ask for new seed cases for an offline, local decoder test."""
+    coverage_block = (
+        "Decoder functions the current corpus has not executed:\n"
+        + "\n".join(uncovered_functions)
+        + "\n\n"
+        if uncovered_functions
+        else ""
+    )
+    return (
+        "You are helping test the robustness of an open-source 5G NAS decoder that the "
+        "researcher runs locally. Propose diverse decoder test inputs, including boundary "
+        "values and unusual but encodable combinations.\n\n"
+        + _seed_prompt_context(spec_snippet, interface)
+        + coverage_block
+        + "Inputs already in the corpus (hex); do not repeat them:\n"
+        + "\n".join(existing_inputs)
+        + f"\n\nReturn only a JSON object with exactly {count} proposals."
+    )
+
+
+def build_seed_refine_prompt(
+    *, interface: str, spec_snippet: str, failures: Sequence[Dict[str, Any]]
+) -> str:
+    """`Refine`: ask for one minimal change per rejected or unparsed seed."""
+    return (
+        "You are repairing decoder test inputs for a locally run open-source 5G NAS "
+        "decoder. For each failed item, return one proposal that changes only what is "
+        "needed to fix the reported error.\n\n"
+        + _seed_prompt_context(spec_snippet, interface)
+        + "Failed items with the observed error:\n"
+        + json.dumps(list(failures), indent=1)
+        + f"\n\nReturn only a JSON object with at most {len(failures)} proposals."
+    )
 
 
 def call_ollama_json(

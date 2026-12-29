@@ -53,8 +53,15 @@ DEFAULT_MSG_SPECS: Dict[str, str] = {
         "response parameter (RES*, 16 octets). Sent in response to AuthenticationRequest."
     ),
     "AuthenticationFailure": (
-        "[TS 24.501 §8.2.3] AuthenticationFailure (5GMM, msgType=0x59): carries 5GMM cause "
+        "[TS 24.501 §8.2.4] AuthenticationFailure (5GMM, msgType=0x59): carries 5GMM cause "
         "(#20, #21, #26) and optional Authentication failure parameter (AUTS, 14 octets for #21)."
+    ),
+    "IdentityResponse": (
+        "[TS 24.501 §8.2.22] IdentityResponse (5GMM, msgType=0x5C): mandatory 5GS mobile identity "
+        "(for example SUCI) answering an IdentityRequest."
+    ),
+    "Status5GMM": (
+        "[TS 24.501 §8.2.29] 5GMM STATUS (5GMM, msgType=0x64): carries a mandatory 5GMM cause."
     ),
     "SecurityModeComplete": (
         "[TS 24.501 §8.2.26] SecurityModeComplete (5GMM, msgType=0x5E): must use "

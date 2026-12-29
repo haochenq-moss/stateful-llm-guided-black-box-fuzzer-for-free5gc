@@ -1,0 +1,36 @@
+Keep LADN information (TS 24.501 9.11.3.30) offsets in int: uint8 arithmetic
+wrapped past the bounds checks. Also check that the TAI list length is present.
+Applies to free5gc/nas v1.3.0.
+
+--- a/ie/ladn_information.go
++++ b/ie/ladn_information.go
+@@ -16,13 +16,13 @@
+ 
+ // UnmarshalBinary handles the value part, not including IEI and length.
+ func (i *LADNInfo) UnmarshalBinary(b []byte) error {
+-	ttlLen := uint8(len(b))
+-	ofs := uint8(0)
++	ttlLen := len(b)
++	ofs := 0
+ 
+ 	for ofs < ttlLen {
+ 		var tmpDT DNN_TAI
+ 
+-		if dnnLen := b[ofs]; dnnLen == 0 || (ofs+1+dnnLen) > ttlLen {
++		if dnnLen := int(b[ofs]); dnnLen == 0 || (ofs+1+dnnLen) > ttlLen {
+ 			return errors.Errorf("LADNInfo UnmarshalBinary: ofs=%d, dnnLen=%d, ttlLen=%d",
+ 				ofs, dnnLen, ttlLen)
+ 		} else {
+@@ -33,7 +33,11 @@
+ 			ofs += dnnLen
+ 		}
+ 
+-		if taiLen := b[ofs]; taiLen == 0 || (ofs+1+taiLen) > ttlLen {
++		if ofs >= ttlLen {
++			return errors.Errorf("LADNInfo UnmarshalBinary: no TAI list at ofs=%d", ofs)
++		}
++
++		if taiLen := int(b[ofs]); taiLen == 0 || (ofs+1+taiLen) > ttlLen {
+ 			return errors.Errorf("LADNInfo UnmarshalBinary: ofs=%d, taiLen=%d, ttlLen=%d",
+ 				ofs, taiLen, ttlLen)
+ 		} else {
