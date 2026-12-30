@@ -1,9 +1,9 @@
 # free5GC NAS fuzzing research prototype
 
 The active research direction is **LLM-Seeded White-Box Fuzzing and Cross-NF
-Fault Attribution for NAS Processing in free5GC**. The implemented slice is LLM
-seed generation plus a Go coverage-guided fuzz target for the real
-`github.com/free5gc/nas` parser pinned by the local free5GC AMF checkout.
+Fault Attribution for NAS Processing in free5GC**. Implemented so far: LLM seed
+generation for the `github.com/free5gc/nas` parser, Go coverage-guided fuzz
+targets for that parser and for AMF NAS handling, and an AMF/SMF call graph.
 Cross-NF replay is not implemented.
 
 ## What is implemented
@@ -17,15 +17,20 @@ Cross-NF replay is not implemented.
   corpus, replays that corpus as ordinary tests, and summarizes real manifests.
 - Seed examples are taken from the pinned NAS module's parser tests. The test
   checks that the valid examples parse before including them in the seeded arm.
+- `whitebox/amf/harness_test.go` fuzzes the pinned AMF's `nas.HandleNAS` for
+  initial registration, authentication, and a registered UE's session messages,
+  removing UE state after each input. NRF, NSSF and SMF are a loopback stub.
+- `whitebox/rank.py` builds an AMF/SMF call and service graph and ranks its
+  functions by centrality, as a heuristic for choosing targets. It does not yet
+  schedule campaigns.
 - `whitebox/seeds.py` turns LLM proposals (DeepSeek API or Ollama) into a
   provenance-tracked corpus, using `llm_client.py` and `spec_rag.py`. Messages
   are encoded by the pinned NAS library (`whitebox/nastool/`); malformed byte
   edits are a separate, labelled mode. See [whitebox/README.md](whitebox/README.md).
 
-This is **unit-target parser fuzzing**, not end-to-end NAS testing. The harness
-does not exercise the AMF handler, NGAP transport, NAS security-context
-validation, an actual UE, or downstream network functions. It does not claim
-that parser errors or recovered panics are security vulnerabilities.
+This is **in-process fuzzing**, not end-to-end NAS testing. No target uses NGAP
+transport, an actual UE, or a real downstream network function. It does not
+claim that parser errors or recovered panics are security vulnerabilities.
 
 ## Run
 
@@ -33,8 +38,8 @@ The standalone runner uses Go 1.26.2 (matching the checked-out free5GC AMF
 module) and Python 3's standard library. Installing the Python package requires
 Python 3.12 or newer as declared in `pyproject.toml`. The runner disables Go
 module downloads; dependencies must already be present in the local Go module
-cache. The fuzz runner only targets the local parser and never opens network
-sockets; only seed generation calls an LLM API.
+cache. Fuzzing uses no network beyond loopback; only seed generation calls an
+LLM API.
 
 From this directory:
 
@@ -74,8 +79,8 @@ AMF, integration-replay, or evaluation features are implemented.
 ## Not implemented yet
 
 - Field-aware mutation inside Go's fuzz loop.
-- AMF procedure/handler fuzzing with stable isolated state and no external side
-  effects.
+- AMF fuzzing of authentication success, AUSF/UDM/PCF responses, and fuzzed
+  security headers or NAS COUNT.
 - Deployment replay, process recovery, AMF-to-NF route evidence, and downstream
   NF fault attribution.
 - Root-cause deduplication, security-impact assessment, CWE assignment, and

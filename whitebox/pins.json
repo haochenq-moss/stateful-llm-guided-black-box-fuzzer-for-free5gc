@@ -1,0 +1,7 @@
+{
+  "amf_commit": "9ba8d971463e7161307cde990f5430b745b7b337",
+  "free5gc_commit": "48a831b55260a2f7e61d3dc486f8479360abfa70",
+  "go_version": "go1.26.2",
+  "nas_version": "v1.3.0",
+  "smf_commit": "dd94a6c435086d2fba333980ef94eba12669f04a"
+}

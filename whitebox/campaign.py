@@ -8,6 +8,7 @@ import os
 import platform
 import re
 import shutil
+import signal
 import statistics
 import subprocess
 import sys
@@ -34,6 +35,44 @@ ARMS = {
         "Only the supplied LLM generation corpus; same message.Parse entry point.",
     ),
 }
+# AMF arms compile a temporary copy of the pinned AMF module.
+AMF_STUB = "NRF, NSSF and SMF are a loopback stub with canned replies."
+AMF_ARMS = {
+    "amf-registration": {
+        "target": "FuzzIsoRegistration",
+        "package": "internal/whitebox",
+        "entry": "amf nas.HandleNAS: InitialUEMessage on a new UE",
+        "description": "Fuzzed initial NAS PDU; UE state is removed after each input.",
+    },
+    "amf-authentication": {
+        "target": "FuzzIsoAuthentication",
+        "package": "internal/whitebox",
+        "entry": "amf nas.HandleNAS: uplink PDU on a UE in Authentication state",
+        "description": (
+            "A fixed registration request, then the fuzzed PDU; UE state is "
+            "removed after each input."
+        ),
+    },
+    "amf-security": {
+        "target": "FuzzNASSecurity",
+        "package": "internal/nas/nas_security",
+        "entry": "amf nas_security.Decode: upstream differential target",
+        "description": "Upstream AMF target, unchanged, with its own corpus.",
+    },
+    "amf-session": {
+        "target": "FuzzIsoSession",
+        "package": "internal/whitebox",
+        "entry": "amf nas.HandleNAS: protected uplink PDU on a registered UE",
+        "description": (
+            "Fuzzed plain 5GMM message, protected by the harness with NIA2/NEA2; "
+            "UE has one PDU session; state is removed after each input."
+        ),
+    },
+}
+ARMS.update(
+    {name: (arm["target"], arm["description"]) for name, arm in AMF_ARMS.items()}
+)
+AMF_COVER_PACKAGES = "github.com/free5gc/amf/internal/...," + COVER_PACKAGES
 PROGRESS_RE = re.compile(
     r"fuzz: elapsed: (?P<elapsed>[^,]+), execs: (?P<execs>\d+) "
     r"\((?P<rate>[\d.]+)/sec\), new interesting: (?P<new>\d+) "
@@ -56,9 +95,13 @@ MATCHED_CONFIG_FIELDS = (
     "nas_version",
     "nas_patches",
     "go_version",
+    "go_build_env",
+    "go_mod_sha256",
+    "go_sum_sha256",
     "host_platform",
     "host_cpu_count",
     "harness_sha256",
+    "amf_config_sha256",
     "target_entry_point",
     "requested_fuzz_seconds",
     "parallel_workers",
@@ -70,7 +113,78 @@ MATCHED_CONFIG_FIELDS = (
 def go_env():
     env = os.environ.copy()
     env.update(GOPROXY="off", GOSUMDB="off", GOTOOLCHAIN="local", GOWORK="off")
+    # Only test-amf --no-nssf may change what the AMF stub does.
+    env.pop("WHITEBOX_AMF_NO_NSSF", None)
+    # Non-interactive shells often skip the profile that puts Go on PATH.
+    if not shutil.which("go", path=env.get("PATH")):
+        go_bin = Path(env.get("GOROOT") or "/usr/local/go") / "bin"
+        env["PATH"] = "{}{}{}".format(env.get("PATH", ""), os.pathsep, go_bin)
     return env
+
+
+def build_metadata():
+    """Toolchain settings and dependency hashes that shape the test binary."""
+    settings = subprocess.run(
+        [
+            "go",
+            "env",
+            "-json",
+            "GOOS",
+            "GOARCH",
+            "GOAMD64",
+            "CGO_ENABLED",
+            "GOFLAGS",
+            "GOEXPERIMENT",
+        ],
+        cwd=str(ROOT),
+        env=go_env(),
+        text=True,
+        stdout=subprocess.PIPE,
+        check=True,
+    ).stdout
+    return {
+        "go_build_env": json.loads(settings),
+        "go_mod_sha256": sha256_file(ROOT / "go.mod"),
+        "go_sum_sha256": sha256_file(ROOT / "go.sum"),
+        "python_version": platform.python_version(),
+    }
+
+
+def observe_checkout(free5gc_root):
+    amf_root = free5gc_root / "NFs" / "amf"
+    try:
+        amf_go_mod = (amf_root / "go.mod").read_text(encoding="utf-8")
+    except OSError:
+        amf_go_mod = ""
+    nas = re.search(r"github\.com/free5gc/nas (v\S+)", amf_go_mod)
+    version = go_version().split()
+    return {
+        "free5gc_commit": git_revision(free5gc_root),
+        "amf_commit": git_revision(amf_root),
+        "smf_commit": git_revision(free5gc_root / "NFs" / "smf"),
+        "go_version": version[2] if len(version) > 2 else None,
+        "nas_version": nas.group(1) if nas else None,
+    }
+
+
+def pin_mismatches(observed):
+    pins = json.loads((ROOT / "pins.json").read_text(encoding="utf-8"))
+    return [
+        "{}: pinned {}, found {}".format(name, expected, observed.get(name))
+        for name, expected in sorted(pins.items())
+        if observed.get(name) != expected
+    ]
+
+
+def dirty_entries(path):
+    result = subprocess.run(
+        ["git", "-C", str(path), "status", "--porcelain"],
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+    return len(result.stdout.splitlines()) if result.returncode == 0 else None
 
 
 def go_version():
@@ -218,18 +332,47 @@ def sha256_file(path):
     return digest.hexdigest()
 
 
-def run_command(command, cwd, env, log_path):
+LOW_MEMORY_KB = 200_000
+
+
+def free_memory_kb():
+    values = [proc_value("/proc/meminfo", key) for key in ("MemAvailable", "SwapFree")]
+    if None in values:
+        return None
+    return sum(int(value.split()[0]) for value in values)
+
+
+def run_command(command, cwd, env, log_path, poll_seconds=5):
+    """Run into log_path, stopping the command before the host runs out of memory."""
     start = time.monotonic()
     with log_path.open("w", encoding="utf-8") as log:
-        completed = subprocess.run(
+        process = subprocess.Popen(
             command,
             cwd=str(cwd),
             env=env,
             stdout=log,
             stderr=subprocess.STDOUT,
-            check=False,
+            start_new_session=True,
         )
-    return completed.returncode, time.monotonic() - start
+        try:
+            while True:
+                try:
+                    process.wait(timeout=poll_seconds)
+                    break
+                except subprocess.TimeoutExpired:
+                    free = free_memory_kb()
+                    if free is not None and free < LOW_MEMORY_KB:
+                        log.write(
+                            "\ncampaign.py: stopped, {} kB of memory and swap "
+                            "left\n".format(free)
+                        )
+                        break
+        finally:
+            # The child has its own process group, so stop all of it together.
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.wait()
+    return process.returncode, time.monotonic() - start
 
 
 def collect_fuzz_corpus(fuzz_cache_dir, target, destination):
@@ -277,6 +420,7 @@ def build_finding_records(run_dir, corpus_files, log_text, manifest):
             "nas_version": manifest["nas_version"],
             "go_version": manifest["go_version"],
             "fuzz_target": manifest["fuzz_target"],
+            "target_entry_point": manifest.get("target_entry_point"),
             "arm": manifest["arm"],
             "requested_fuzz_seconds": manifest["requested_fuzz_seconds"],
             "parallel_workers": manifest["parallel_workers"],
@@ -348,13 +492,18 @@ def prepare_workspace(workspace, patches):
     """Copy the harness; optionally swap in a patched copy of the NAS module."""
     for name in ("decoder_test.go", "go.mod", "go.sum"):
         shutil.copy2(str(ROOT / name), str(workspace / name))
+    apply_nas_patches(workspace, patches)
+
+
+def apply_nas_patches(module_dir, patches):
+    """Point the module in module_dir at a patched copy of the NAS library."""
     if not patches:
         return
 
     def go(*arguments):
         return subprocess.run(
             ["go", *arguments],
-            cwd=str(workspace),
+            cwd=str(module_dir),
             env=go_env(),
             text=True,
             stdout=subprocess.PIPE,
@@ -362,7 +511,7 @@ def prepare_workspace(workspace, patches):
         ).stdout.strip()
 
     source = Path(go("list", "-m", "-f", "{{.Dir}}", NAS_MODULE))
-    patched = workspace / "nas-patched"
+    patched = module_dir / "nas-patched"
     # Module cache entries are read-only, so copy contents without permissions.
     for item in source.rglob("*"):
         if item.is_file():
@@ -400,8 +549,89 @@ def test_patched():
         ).returncode
 
 
+def harness_path(arm, free5gc_root):
+    if arm not in AMF_ARMS:
+        return ROOT / "decoder_test.go"
+    if AMF_ARMS[arm]["package"] == "internal/whitebox":
+        return ROOT / "amf" / "harness_test.go"
+    return free5gc_root / "NFs" / "amf" / AMF_ARMS[arm]["package"] / "fuzz_test.go"
+
+
+def amf_config_path(free5gc_root):
+    return free5gc_root / "config" / "amfcfg.yaml"
+
+
+def prepare_target(workspace, arm, patches, free5gc_root):
+    """Fill workspace for one arm; return the directory to run `go test` in."""
+    if arm not in AMF_ARMS:
+        prepare_workspace(workspace, patches)
+        return workspace
+    module = workspace / "amf"
+    shutil.copytree(
+        str(free5gc_root / "NFs" / "amf"),
+        str(module),
+        ignore=shutil.ignore_patterns(".git"),
+    )
+    harness = module / "internal" / "whitebox"
+    harness.mkdir()
+    shutil.copy2(str(ROOT / "amf" / "harness_test.go"), str(harness))
+    shutil.copy2(str(amf_config_path(free5gc_root)), str(harness))
+    apply_nas_patches(module, patches)
+    return module / AMF_ARMS[arm]["package"]
+
+
+def go_test_flags(arm):
+    # -trimpath lets temporary copies of AMF reuse the build cache.
+    return ["-trimpath", "-p=1", "-vet=off"] if arm in AMF_ARMS else []
+
+
+def test_amf(free5gc_root, no_nssf=False):
+    """Run the harness tests in a temporary copy of the pinned AMF."""
+    mismatches = pin_mismatches(observe_checkout(free5gc_root))
+    if mismatches:
+        raise SystemExit("Differs from pins.json:\n" + "\n".join(mismatches))
+    env, selected = go_env(), "^Test"
+    if no_nssf:
+        # Reproduces the hang; the stuck goroutine would disturb other tests.
+        env["WHITEBOX_AMF_NO_NSSF"] = "1"
+        selected = "^TestSliceWithoutRoutingInfoReturns$"
+    with tempfile.TemporaryDirectory(prefix="amf-harness-test-") as temp:
+        package_dir = prepare_target(Path(temp), "amf-session", [], free5gc_root)
+        command = ["go", "test", *go_test_flags("amf-session")]
+        return subprocess.run(
+            command + ["-run={}".format(selected), "-count=1", "-v", "."],
+            cwd=str(package_dir),
+            env=env,
+            check=False,
+        ).returncode
+
+
+def recorded_checkout(manifest):
+    """The checkout an AMF run compiled; refuse to reproduce it from another."""
+    if manifest.get("arm") not in AMF_ARMS:
+        return None
+    root = Path(manifest["free5gc_root"])
+    if (
+        git_revision(root / "NFs" / "amf") != manifest["amf_commit"]
+        or dirty_entries(root / "NFs" / "amf") != manifest["amf_dirty_entries"]
+        or sha256_file(amf_config_path(root)) != manifest["amf_config_sha256"]
+    ):
+        raise ValueError("The AMF checkout or config no longer matches the run")
+    return root
+
+
 def run_campaign(args):
     target, arm_description = ARMS[args.arm]
+    free5gc_root = args.free5gc_root.resolve()
+    amf_root = free5gc_root / "NFs" / "amf"
+    mismatches = pin_mismatches(observe_checkout(free5gc_root))
+    if args.arm in AMF_ARMS and dirty_entries(amf_root) != 0:
+        mismatches.append("amf_dirty_entries: the AMF source has uncommitted changes")
+    if mismatches and not args.allow_unpinned:
+        raise SystemExit(
+            "Checkout or toolchain differs from whitebox/pins.json "
+            "(--allow-unpinned records and continues):\n" + "\n".join(mismatches)
+        )
     seed_files, seed_set = {}, None
     if args.arm == "llm-seeded":
         seed_files, seed_set = load_seed_set(args.seed_dir)
@@ -416,17 +646,44 @@ def run_campaign(args):
     worktree = run_dir / ".worktree"
     worktree.mkdir()
     patches = nas_patches() if args.patched else []
-    prepare_workspace(worktree, patches)
+    package_dir = prepare_target(worktree, args.arm, patches, free5gc_root)
     if seed_files:
-        seed_target = worktree / "testdata" / "fuzz" / target
+        seed_target = package_dir / "testdata" / "fuzz" / target
         seed_target.mkdir(parents=True)
         for name, source in seed_files.items():
             shutil.copy2(str(source), str(seed_target / name))
+    # A target may ship its own corpus; only new files there are failures.
+    supplied = set(seed_files)
+    supplied_dir = package_dir / "testdata" / "fuzz" / target
+    if supplied_dir.is_dir():
+        supplied.update(p.name for p in supplied_dir.iterdir())
     env = go_env()
+
+    build_seconds = 0.0
+    if args.arm in AMF_ARMS:
+        # Instrumenting AMF's dependencies can make a small host unresponsive, so
+        # build with a tighter GC target first; the timed run reuses the cache.
+        _, build_seconds = run_command(
+            [
+                "go",
+                "test",
+                *go_test_flags(args.arm),
+                "-run=^$",
+                "-fuzz=^{}$".format(target),
+                "-fuzztime=1x",
+                "-parallel=1",
+                "-args",
+                "-test.fuzzcachedir={}".format(run_dir / ".fuzz-cache" / "build"),
+            ],
+            package_dir,
+            dict(env, GOGC="30"),
+            run_dir / "build.log",
+        )
 
     command = [
         "go",
         "test",
+        *go_test_flags(args.arm),
         "-run=^$",
         "-fuzz=^{}$".format(target),
         "-fuzztime={}".format(duration),
@@ -438,7 +695,7 @@ def run_campaign(args):
     ]
     started_at = datetime.now(timezone.utc).isoformat()
     exit_code, wall_seconds = run_command(
-        command, worktree, env, run_dir / "go-fuzz.log"
+        command, package_dir, env, run_dir / "go-fuzz.log"
     )
     log_text = (run_dir / "go-fuzz.log").read_text(encoding="utf-8", errors="replace")
     progress = parse_progress(log_text)
@@ -453,9 +710,9 @@ def run_campaign(args):
     )
     failure_files = [
         path
-        for path in copy_failure_corpus(worktree, target, saved_corpus)
+        for path in copy_failure_corpus(package_dir, target, saved_corpus)
         # A supplied seed is a candidate only if Go named it in a failure.
-        if path.name not in seed_files
+        if path.name not in supplied
         or (exit_code != 0 and "{}/{}".format(target, path.name) in log_text)
     ]
     corpus_paths = sorted(p for p in saved_corpus.iterdir() if p.is_file())
@@ -466,8 +723,7 @@ def run_campaign(args):
     if (run_dir / ".fuzz-cache").exists():
         shutil.rmtree(str(run_dir / ".fuzz-cache"))
 
-    free5gc_root = args.free5gc_root.resolve()
-    amf_root = free5gc_root / "NFs" / "amf"
+    amf_arm = AMF_ARMS.get(args.arm)
 
     manifest = {
         "schema_version": 1,
@@ -476,22 +732,36 @@ def run_campaign(args):
         "arm": args.arm,
         "arm_description": arm_description,
         "fuzz_target": target,
-        "target_entry_point": "github.com/free5gc/nas/message.Parse(data, nil)",
+        "target_entry_point": (
+            amf_arm["entry"]
+            if amf_arm
+            else "github.com/free5gc/nas/message.Parse(data, nil)"
+        ),
         "target_scope": (
-            "In-process NAS message decoder only; no AMF handler, NGAP transport, "
-            "security-context validation, or downstream NF processing."
+            "In-process AMF code; no NGAP transport or real downstream NF. " + AMF_STUB
+            if amf_arm
+            else "In-process NAS message decoder only; no AMF handler, NGAP "
+            "transport, security-context validation, or downstream NF processing."
+        ),
+        "free5gc_root": str(free5gc_root),
+        "amf_config_sha256": (
+            sha256_file(amf_config_path(free5gc_root)) if amf_arm else None
         ),
         "nas_module": NAS_MODULE,
         "nas_version": NAS_VERSION,
         "nas_patches": patches,
         "free5gc_commit": git_revision(free5gc_root),
         "amf_commit": git_revision(amf_root),
+        "free5gc_dirty_entries": dirty_entries(free5gc_root),
+        "amf_dirty_entries": dirty_entries(amf_root),
+        "pin_mismatches": mismatches,
+        **build_metadata(),
         "go_version": go_version(),
         "host_platform": platform.platform(),
         "host_cpu_model": proc_value("/proc/cpuinfo", "model name"),
         "host_memory_total": proc_value("/proc/meminfo", "MemTotal"),
         "host_cpu_count": os.cpu_count(),
-        "harness_sha256": sha256_file(ROOT / "decoder_test.go"),
+        "harness_sha256": sha256_file(harness_path(args.arm, free5gc_root)),
         "fuzzer_rng_seed": (
             "Go testing.F does not expose a seed flag; seed corpus and source "
             "hash are recorded instead."
@@ -506,7 +776,8 @@ def run_campaign(args):
         "fuzz_minimize_time_budget": "0s" if args.no_minimize else "5s",
         "command": command,
         "exit_code": exit_code,
-        "wall_seconds_including_build": round(wall_seconds, 3),
+        "build_seconds_before_fuzzing": round(build_seconds, 3),
+        "wall_seconds_including_build": round(wall_seconds + build_seconds, 3),
         "fuzz_target_test_duration_seconds": fuzz_target_duration,
         "fuzz_elapsed_last_reported_seconds": fuzz_elapsed,
         "requested_fuzz_budget_completed": exit_code == 0,
@@ -581,6 +852,7 @@ def replay_corpus(run_dir, force_patched=False):
     if not corpus_dir.is_dir() or not any(corpus_dir.iterdir()):
         raise ValueError("No Go fuzz-cache corpus was saved for this run")
     patches = recorded_patches(manifest)
+    free5gc_root = recorded_checkout(manifest)
     # Checking an older run against newer fixes must not overwrite its evidence.
     check_fix = force_patched and patches != nas_patches()
     if check_fix:
@@ -588,18 +860,25 @@ def replay_corpus(run_dir, force_patched=False):
     stem = "corpus-replay-patched" if check_fix else "corpus-replay"
 
     with tempfile.TemporaryDirectory(prefix="nas-fuzz-replay-") as temp:
-        replay_root = Path(temp)
-        prepare_workspace(replay_root, patches)
-        target_corpus = replay_root / "testdata" / "fuzz" / target
-        target_corpus.mkdir(parents=True)
+        arm = manifest.get("arm")
+        package_dir = prepare_target(Path(temp), arm, patches, free5gc_root)
+        target_corpus = package_dir / "testdata" / "fuzz" / target
+        target_corpus.mkdir(parents=True, exist_ok=True)
         for item in corpus_dir.iterdir():
             if item.is_file():
                 shutil.copy2(str(item), str(target_corpus / item.name))
 
         env = go_env()
-        command = ["go", "test", "-run=^{}$".format(target), "-count=1", "-v"]
+        command = [
+            "go",
+            "test",
+            *go_test_flags(arm),
+            "-run=^{}$".format(target),
+            "-count=1",
+            "-v",
+        ]
         log_path = run_dir / (stem + ".log")
-        code, wall_seconds = run_command(command, replay_root, env, log_path)
+        code, wall_seconds = run_command(command, package_dir, env, log_path)
 
     replay_result = {
         "status": "passed" if code == 0 else "failed",
@@ -660,27 +939,32 @@ def measure_coverage(run_dir):
     target = manifest.get("fuzz_target")
     if target not in {value[0] for value in ARMS.values()}:
         raise ValueError("Unknown or missing fuzz target in campaign manifest")
+    arm = manifest.get("arm")
+    packages = AMF_COVER_PACKAGES if arm in AMF_ARMS else COVER_PACKAGES
     with tempfile.TemporaryDirectory(prefix="nas-fuzz-cover-") as temp:
-        work = Path(temp)
-        prepare_workspace(work, recorded_patches(manifest))
-        shutil.copytree(
-            str(run_dir / "corpus" / target), str(work / "testdata" / "fuzz" / target)
+        package_dir = prepare_target(
+            Path(temp), arm, recorded_patches(manifest), recorded_checkout(manifest)
         )
+        target_corpus = package_dir / "testdata" / "fuzz" / target
+        target_corpus.mkdir(parents=True, exist_ok=True)
+        for item in (run_dir / "corpus" / target).iterdir():
+            shutil.copy2(str(item), str(target_corpus / item.name))
         command = [
             "go",
             "test",
+            *go_test_flags(arm),
             "-run=^{}$".format(target),
             "-count=1",
-            "-coverpkg={}".format(COVER_PACKAGES),
+            "-coverpkg={}".format(packages),
             "-coverprofile=cover.out",
         ]
         log_path = run_dir / "coverage.log"
-        code, _ = run_command(command, work, go_env(), log_path)
-        if not (work / "cover.out").is_file():
+        code, _ = run_command(command, package_dir, go_env(), log_path)
+        if not (package_dir / "cover.out").is_file():
             raise ValueError("No coverage profile; see {}".format(log_path))
         report = subprocess.run(
             ["go", "tool", "cover", "-func=cover.out"],
-            cwd=str(work),
+            cwd=str(package_dir),
             env=go_env(),
             text=True,
             stdout=subprocess.PIPE,
@@ -690,7 +974,12 @@ def measure_coverage(run_dir):
     result = {
         "label": "corpus-replay statement coverage (not fuzz-engine edge feedback)",
         "fuzz_target": target,
-        "packages": COVER_PACKAGES,
+        "packages": packages,
+        "executed_locations": sorted(
+            line.split()[0].rstrip(":")
+            for line in report.splitlines()
+            if not line.startswith("total:") and not line.endswith("\t0.0%")
+        ),
         "group": manifest.get("group"),
         "nas_patches": manifest.get("nas_patches") or [],
         "replay_exit_code": code,
@@ -703,7 +992,13 @@ def measure_coverage(run_dir):
         json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
     print(
-        json.dumps({k: v for k, v in result.items() if k != "uncovered_functions"})
+        json.dumps(
+            {
+                k: v
+                for k, v in result.items()
+                if k not in ("uncovered_functions", "executed_locations")
+            }
+        )
     )
     return code
 
@@ -739,6 +1034,14 @@ def analyze_runs(paths, output_path):
         if manifest.get("fuzz_target") != ARMS[manifest["arm"]][0]:
             raise ValueError("Fuzz target does not match arm: {}".format(manifest_path))
         manifest.setdefault("nas_patches", [])
+        # Older runs lack these; they stay comparable only with each other.
+        for field in (
+            "go_build_env",
+            "go_mod_sha256",
+            "go_sum_sha256",
+            "amf_config_sha256",
+        ):
+            manifest.setdefault(field, None)
         manifests.append(manifest)
 
     matched_configuration = None
@@ -856,6 +1159,11 @@ def build_parser():
         action="store_true",
         help="apply patches/*.patch to a temporary copy of the NAS module",
     )
+    run.add_argument(
+        "--allow-unpinned",
+        action="store_true",
+        help="run although the checkout or toolchain differs from pins.json",
+    )
     run.add_argument("--seconds", type=int, default=30)
     run.add_argument("--parallel", type=int, default=1)
     run.add_argument(
@@ -867,7 +1175,7 @@ def build_parser():
         "--free5gc-root",
         type=Path,
         default=FREE5GC_ROOT,
-        help="local free5GC checkout used only to record revision metadata",
+        help="local free5GC checkout, checked against pins.json",
     )
     run.add_argument(
         "--output-dir", type=Path, default=ROOT / "results" / "go-fuzz"
@@ -883,6 +1191,13 @@ def build_parser():
         help="check a run's corpus against all of patches/ (kept separately)",
     )
     subparsers.add_parser("test-patched", help="run Go tests against patches/")
+    amf = subparsers.add_parser("test-amf", help="run the AMF harness tests")
+    amf.add_argument("--free5gc-root", type=Path, default=FREE5GC_ROOT)
+    amf.add_argument(
+        "--no-nssf",
+        action="store_true",
+        help="reproduce the slice lookup hang: the stub registers no NSSF",
+    )
 
     coverage = subparsers.add_parser(
         "coverage", help="statement coverage of the NAS library for a saved corpus"
@@ -913,6 +1228,8 @@ def main(argv=None):
         return replay_corpus(args.run_dir, args.patched)
     if args.command == "test-patched":
         return test_patched()
+    if args.command == "test-amf":
+        return test_amf(args.free5gc_root.resolve(), args.no_nssf)
     if args.command == "coverage":
         return measure_coverage(args.run_dir)
     return analyze_runs(args.run_dirs, args.output.resolve())

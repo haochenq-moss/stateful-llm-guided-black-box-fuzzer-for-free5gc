@@ -3,6 +3,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -282,6 +283,56 @@ class SeedPipelineTests(unittest.TestCase):
             uncovered,
             ["message/b.go:UnmarshalBinary", "ie/a.go:UnmarshalBinary"],
         )
+
+
+class MemoryGuardTests(unittest.TestCase):
+    def test_command_is_stopped_when_memory_runs_out(self):
+        with tempfile.TemporaryDirectory() as temp:
+            log = Path(temp) / "run.log"
+            with mock.patch.object(campaign, "free_memory_kb", return_value=1):
+                code, seconds = campaign.run_command(
+                    ["sh", "-c", "sleep 30 & wait"], temp, None, log, poll_seconds=0.1
+                )
+            self.assertNotEqual(code, 0)
+            self.assertLess(seconds, 10)
+            self.assertIn("campaign.py: stopped", log.read_text(encoding="utf-8"))
+
+
+class AmfWorkspaceTests(unittest.TestCase):
+    def test_amf_arm_builds_in_a_copy_with_the_harness(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "free5gc"
+            (root / "NFs" / "amf" / ".git").mkdir(parents=True)
+            (root / "NFs" / "amf" / "internal").mkdir()
+            (root / "config").mkdir()
+            (root / "config" / "amfcfg.yaml").write_text("info: {}\n", encoding="utf-8")
+            workspace = Path(temp) / "work"
+            workspace.mkdir()
+            package = campaign.prepare_target(workspace, "amf-session", [], root)
+            self.assertEqual(package, workspace / "amf" / "internal" / "whitebox")
+            self.assertEqual(
+                sorted(p.name for p in package.iterdir()),
+                ["amfcfg.yaml", "harness_test.go"],
+            )
+            self.assertFalse((workspace / "amf" / ".git").exists())
+            self.assertFalse((root / "NFs" / "amf" / "internal" / "whitebox").exists())
+
+    def test_ambient_environment_cannot_remove_the_stub_nssf(self):
+        with mock.patch.dict("os.environ", {"WHITEBOX_AMF_NO_NSSF": "1"}):
+            self.assertNotIn("WHITEBOX_AMF_NO_NSSF", campaign.go_env())
+
+
+class PinningTests(unittest.TestCase):
+    def test_pin_mismatches_name_only_what_differs(self):
+        pins = json.loads((campaign.ROOT / "pins.json").read_text(encoding="utf-8"))
+        self.assertEqual(campaign.pin_mismatches(dict(pins)), [])
+        changed = campaign.pin_mismatches(dict(pins, amf_commit="other"))
+        self.assertEqual(len(changed), 1)
+        self.assertIn("amf_commit", changed[0])
+
+    def test_go_is_found_when_missing_from_path(self):
+        with mock.patch.dict("os.environ", {"PATH": "/nonexistent", "GOROOT": "/g"}):
+            self.assertEqual(campaign.go_env()["PATH"], "/nonexistent:/g/bin")
 
 
 if __name__ == "__main__":

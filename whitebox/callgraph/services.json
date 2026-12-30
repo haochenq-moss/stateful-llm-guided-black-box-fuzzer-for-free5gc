@@ -1,0 +1,14 @@
+{
+  "smf/PDUSess.PostSmContexts": {
+    "handler": "(*github.com/free5gc/smf/internal/sbi.Server).HTTPPostSmContexts",
+    "evidence": "NFs/smf/internal/sbi/api_pdusession.go: POST /sm-contexts"
+  },
+  "smf/PDUSess.UpdateSmContext": {
+    "handler": "(*github.com/free5gc/smf/internal/sbi.Server).HTTPUpdateSmContext",
+    "evidence": "NFs/smf/internal/sbi/api_pdusession.go: POST /sm-contexts/:smContextRef/modify"
+  },
+  "smf/PDUSess.ReleaseSmContext": {
+    "handler": "(*github.com/free5gc/smf/internal/sbi.Server).HTTPReleaseSmContext",
+    "evidence": "NFs/smf/internal/sbi/api_pdusession.go: POST /sm-contexts/:smContextRef/release"
+  }
+}
