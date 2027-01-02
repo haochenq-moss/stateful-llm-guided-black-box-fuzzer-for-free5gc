@@ -37,6 +37,8 @@ ARMS = {
 }
 # AMF arms compile a temporary copy of the pinned AMF module.
 AMF_STUB = "NRF, NSSF and SMF are a loopback stub with canned replies."
+# Used by experiment.py and test-amf; the campaign arms below do not compile it.
+TRACE_HARNESS = ROOT / "amf" / "trace_test.go"
 AMF_ARMS = {
     "amf-registration": {
         "target": "FuzzIsoRegistration",
@@ -113,8 +115,16 @@ MATCHED_CONFIG_FIELDS = (
 def go_env():
     env = os.environ.copy()
     env.update(GOPROXY="off", GOSUMDB="off", GOTOOLCHAIN="local", GOWORK="off")
-    # Only test-amf --no-nssf may change what the AMF stub does.
-    env.pop("WHITEBOX_AMF_NO_NSSF", None)
+    # Only test-amf --no-nssf and experiment.py may change what the harness does.
+    for name in (
+        "WHITEBOX_AMF_NO_NSSF",
+        "WHITEBOX_AMF_CORE",
+        "WHITEBOX_TRACE_LOG",
+        "WHITEBOX_SEED_DUMP",
+        "WHITEBOX_MAX_STEPS",
+        "WHITEBOX_PREFIX",
+    ):
+        env.pop(name, None)
     # Non-interactive shells often skip the profile that puts Go on PATH.
     if not shutil.which("go", path=env.get("PATH")):
         go_bin = Path(env.get("GOROOT") or "/usr/local/go") / "bin"
@@ -585,11 +595,14 @@ def go_test_flags(arm):
     return ["-trimpath", "-p=1", "-vet=off"] if arm in AMF_ARMS else []
 
 
-def test_amf(free5gc_root, no_nssf=False):
+def test_amf(free5gc_root, no_nssf=False, allow_unpinned=False):
     """Run the harness tests in a temporary copy of the pinned AMF."""
     mismatches = pin_mismatches(observe_checkout(free5gc_root))
     if mismatches:
-        raise SystemExit("Differs from pins.json:\n" + "\n".join(mismatches))
+        message = "Differs from pins.json:\n" + "\n".join(mismatches)
+        if not allow_unpinned:
+            raise SystemExit(message)
+        print(message, flush=True)
     env, selected = go_env(), "^Test"
     if no_nssf:
         # Reproduces the hang; the stuck goroutine would disturb other tests.
@@ -597,6 +610,7 @@ def test_amf(free5gc_root, no_nssf=False):
         selected = "^TestSliceWithoutRoutingInfoReturns$"
     with tempfile.TemporaryDirectory(prefix="amf-harness-test-") as temp:
         package_dir = prepare_target(Path(temp), "amf-session", [], free5gc_root)
+        shutil.copy2(str(TRACE_HARNESS), str(package_dir))
         command = ["go", "test", *go_test_flags("amf-session")]
         return subprocess.run(
             command + ["-run={}".format(selected), "-count=1", "-v", "."],
@@ -1194,6 +1208,11 @@ def build_parser():
     amf = subparsers.add_parser("test-amf", help="run the AMF harness tests")
     amf.add_argument("--free5gc-root", type=Path, default=FREE5GC_ROOT)
     amf.add_argument(
+        "--allow-unpinned",
+        action="store_true",
+        help="test although the checkout or toolchain differs from pins.json",
+    )
+    amf.add_argument(
         "--no-nssf",
         action="store_true",
         help="reproduce the slice lookup hang: the stub registers no NSSF",
@@ -1229,7 +1248,9 @@ def main(argv=None):
     if args.command == "test-patched":
         return test_patched()
     if args.command == "test-amf":
-        return test_amf(args.free5gc_root.resolve(), args.no_nssf)
+        return test_amf(
+            args.free5gc_root.resolve(), args.no_nssf, args.allow_unpinned
+        )
     if args.command == "coverage":
         return measure_coverage(args.run_dir)
     return analyze_runs(args.run_dirs, args.output.resolve())

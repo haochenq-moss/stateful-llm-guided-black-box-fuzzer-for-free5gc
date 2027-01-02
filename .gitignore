@@ -12,5 +12,9 @@ wheels/
 # Local Go fuzz campaign outputs
 /whitebox/results/
 
+# Pinned source snapshot and deployment settings (scripts/)
+/.work/
+/scripts/remote.env
+
 # API keys
 .env

@@ -52,6 +52,17 @@ var (
 	setupErr error
 	stub     = &stubCore{}
 	ran      *amf_context.AmfRan
+
+	// trace_test.go replaces these three for the scheduling experiment; without
+	// it the targets below behave as before.
+	extraNF      func(w http.ResponseWriter, r *http.Request) (operation string, handled bool)
+	configureRan = func(*amf_context.AmfRan) {}
+	fuzzedStep   = func(tb testing.TB, ranUe *amf_context.RanUe, procedure int64,
+		_, sent []byte, initial bool,
+	) {
+		tb.Helper()
+		handle(tb, ranUe, procedure, sent, initial)
+	}
 )
 
 type stubRequest struct {
@@ -74,6 +85,12 @@ func (s *stubCore) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	const contexts = "/nsmf-pdusession/v1/sm-contexts"
 	operation := r.Method + " " + r.URL.Path
+	if extraNF != nil {
+		if name, handled := extraNF(w, r); handled {
+			s.record(name, body)
+			return
+		}
+	}
 	switch {
 	case r.URL.Path == "/nnrf-disc/v1/nf-instances":
 		target := r.URL.Query().Get("target-nf-type")
@@ -113,6 +130,10 @@ func (s *stubCore) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	default:
 		reply(http.StatusNotFound, "application/problem+json", `{"status":404}`)
 	}
+	s.record(operation, body)
+}
+
+func (s *stubCore) record(operation string, body []byte) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if len(s.requests) < 1024 {
@@ -167,6 +188,7 @@ func setup(tb testing.TB) {
 			return
 		}
 		ran = &amf_context.AmfRan{AnType: access, Log: logger.NgapLog, Conn: sink{}}
+		configureRan(ran)
 	})
 	if setupErr != nil {
 		tb.Fatalf("harness setup: %v", setupErr)
@@ -408,7 +430,7 @@ func runRegistration(tb testing.TB, data []byte) []stubRequest {
 	tb.Helper()
 	ranUe, _, cleanup := newUE(tb, "")
 	defer cleanup()
-	handle(tb, ranUe, ngapMessage.ProcedureCodeInitialUEMessage, data, true)
+	fuzzedStep(tb, ranUe, ngapMessage.ProcedureCodeInitialUEMessage, data, data, true)
 	return stub.take()
 }
 
@@ -421,12 +443,15 @@ func runAuthentication(tb testing.TB, data []byte) []stubRequest {
 	if ue == nil {
 		return nil
 	}
-	ue.State[access].Set(amf_context.Authentication)
-	ue.RequestIdentityType = ie.IdType_5GS_SUCI
-	ue.AuthenticationCtx = &models.Ausf_UEAU_UEAuthenticationCtx{
-		AuthType: models.Ausf_UEAU_AuthType_5_G_AKA,
+	// With an AUSF stub the AMF gets here itself; otherwise set the state.
+	if !ue.State[access].Is(amf_context.Authentication) {
+		ue.State[access].Set(amf_context.Authentication)
+		ue.RequestIdentityType = ie.IdType_5GS_SUCI
+		ue.AuthenticationCtx = &models.Ausf_UEAU_UEAuthenticationCtx{
+			AuthType: models.Ausf_UEAU_AuthType_5_G_AKA,
+		}
 	}
-	handle(tb, ranUe, ngapMessage.ProcedureCodeUplinkNASTransport, data, false)
+	fuzzedStep(tb, ranUe, ngapMessage.ProcedureCodeUplinkNASTransport, data, data, false)
 	return stub.take()
 }
 
@@ -438,7 +463,7 @@ func runSession(tb testing.TB, plain []byte) []stubRequest {
 	if err != nil {
 		return nil
 	}
-	handle(tb, ranUe, ngapMessage.ProcedureCodeUplinkNASTransport, packet, false)
+	fuzzedStep(tb, ranUe, ngapMessage.ProcedureCodeUplinkNASTransport, plain, packet, false)
 	return stub.take()
 }
 

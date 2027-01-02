@@ -65,6 +65,10 @@ reaches it shows that AMF sent it, nothing about a real NF. No AUSF, UDM or PCF
 is emulated, so registration and authentication stop where AMF needs them. NGAP
 downlink writes are discarded.
 
+The ordered-trace targets (`amf/trace_test.go`), which add AUSF, UDM and PCF
+replies to reach the Registered state, are used only by the
+[scheduling experiment](EXPERIMENT.md) and `test-amf`.
+
 The first AMF fuzz build instruments every dependency and takes a long time on
 the 1-CPU, 1.9 GB study host, which rebooted once during such a build; the
 cause was not confirmed. The runner therefore builds first with `GOGC=30`,
@@ -259,6 +263,7 @@ have not been triggered or patched.
 | Seed acceptance and LLM latency | Recorded per generation; not aggregated by `analyze` |
 | Time to first fault, root-cause deduplication | Manual |
 | Downstream NF replay | Not implemented |
+| Outer scheduling of stateful traces | [Implemented](EXPERIMENT.md); results and their limits are in [reports/](../reports/) |
 
 A meaningful comparison needs repeated, longer runs on an otherwise idle
 machine. On the shared one-CPU host used here, the load average exceeded 8 and
@@ -353,6 +358,11 @@ modeled.
 
 ## Target scheduling
 
+This is the earlier fixed-allocation scheduler over the four campaign targets.
+[EXPERIMENT.md](EXPERIMENT.md) describes the windowed experiment, which has its
+own targets and replaces these centrality features with per-message slices of
+the GMM state machine (`graphmap.py`).
+
 ```bash
 python3 schedule.py plan --budget 120      # features and allocations only
 python3 schedule.py compare --budget 120 --repeats 2 --measure betweenness
@@ -391,9 +401,7 @@ Other NFs' tests were not run.
 
 ## Next steps
 
-1. Schedule campaigns across the AMF targets (graph-guided against uniform,
-   same total budget). `rank.py` still observes only the upstream targets, so it
-   needs the new ones first.
+1. Run the [scheduling experiment](EXPERIMENT.md) with repeats on an idle host.
 2. Verify actual registration and PDU-session routes in this pinned free5GC
    revision before attempting local deployment replay.
 3. Implement an explicit replay harness and evidence capture for process,

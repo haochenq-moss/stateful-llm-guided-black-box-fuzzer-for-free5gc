@@ -21,8 +21,13 @@ Cross-NF replay is not implemented.
   initial registration, authentication, and a registered UE's session messages,
   removing UE state after each input. NRF, NSSF and SMF are a loopback stub.
 - `whitebox/rank.py` builds an AMF/SMF call and service graph and ranks its
-  functions by centrality, as a heuristic for choosing targets. It does not yet
-  schedule campaigns.
+  functions by centrality, as a heuristic for choosing targets.
+- `whitebox/experiment.py` compares outer schedulers over stateful AMF trace
+  targets, using lifecycle and coverage feedback, call-graph slices per GMM
+  state and message (`graphmap.py`) and validated live LLM seeds (`llm.py`,
+  `llm_seeds.py`). It checkpoints every window, and `scripts/remote_*.sh` run it
+  on another host. See [whitebox/EXPERIMENT.md](whitebox/EXPERIMENT.md) and the
+  results in [reports/](reports/).
 - `whitebox/seeds.py` turns LLM proposals (DeepSeek API or Ollama) into a
   provenance-tracked corpus, using `llm_client.py` and `spec_rag.py`. Messages
   are encoded by the pinned NAS library (`whitebox/nastool/`); malformed byte
@@ -79,8 +84,8 @@ AMF, integration-replay, or evaluation features are implemented.
 ## Not implemented yet
 
 - Field-aware mutation inside Go's fuzz loop.
-- AMF fuzzing of authentication success, AUSF/UDM/PCF responses, and fuzzed
-  security headers or NAS COUNT.
+- AMF fuzzing of varied AUSF/UDM/PCF responses (the trace targets use fixed
+  successful replies), fuzzed security headers or NAS COUNT.
 - Deployment replay, process recovery, AMF-to-NF route evidence, and downstream
   NF fault attribution.
 - Root-cause deduplication, security-impact assessment, CWE assignment, and

@@ -61,6 +61,10 @@ type Graph struct {
 	Nodes        []Node            `json:"nodes"`
 	Edges        []Edge            `json:"edges"`
 	ServiceCalls []ServiceCall     `json:"service_calls"`
+	Transitions  []Transition      `json:"fsm_transitions"`
+	Cases        []Case            `json:"fsm_cases"`
+	Sends        []Send            `json:"fsm_sends"`
+	Unresolved   []Unresolved      `json:"unresolved_calls"`
 }
 
 type extractor struct {
@@ -177,17 +181,42 @@ func Extract(dir, algorithm string, patterns []string) (*Graph, error) {
 	nodes := map[string]Node{}
 	edges := map[[2]string]*Edge{}
 	services := map[ServiceCall]bool{}
+	sends := map[Send]bool{}
+	unresolved := map[Unresolved]bool{}
 	for fn := range ssautil.AllFunctions(program) {
 		from, ok := e.node(fn)
 		if !ok {
 			continue
 		}
 		nodes[from.ID] = from
+		resolved := map[ssa.CallInstruction]bool{}
+		if node := calls.Nodes[fn]; node != nil {
+			for _, out := range node.Out {
+				resolved[out.Site] = true
+			}
+		}
+		site := func(pos token.Pos) string {
+			position := e.fset.Position(pos)
+			return fmt.Sprintf("%s:%d", path.Join(from.Pkg,
+				filepath.Base(position.Filename)), position.Line)
+		}
 		for _, block := range fn.Blocks {
 			for _, instruction := range block.Instrs {
 				call, isCall := instruction.(ssa.CallInstruction)
 				if !isCall {
 					continue
+				}
+				if event, found := sendOf(call); found {
+					sends[Send{From: from.ID, Event: event, Site: site(call.Pos())}] = true
+				}
+				common := call.Common()
+				_, builtin := common.Value.(*ssa.Builtin)
+				if common.StaticCallee() == nil && !builtin && !resolved[call] {
+					kind := "function-value"
+					if common.IsInvoke() {
+						kind = "interface"
+					}
+					unresolved[Unresolved{From: from.ID, Kind: kind, Site: site(call.Pos())}] = true
 				}
 				if nf, service, operation, found := serviceOperation(call); found {
 					position := e.fset.Position(call.Pos())
@@ -245,6 +274,22 @@ func Extract(dir, algorithm string, patterns []string) (*Graph, error) {
 	for call := range services {
 		graph.ServiceCalls = append(graph.ServiceCalls, call)
 	}
+	facts := extractFSM(program.Fset, initial)
+	graph.Transitions, graph.Cases = facts.transitions, facts.cases
+	for send := range sends {
+		graph.Sends = append(graph.Sends, send)
+	}
+	for call := range unresolved {
+		graph.Unresolved = append(graph.Unresolved, call)
+	}
+	sort.Slice(graph.Sends, func(i, j int) bool {
+		a, b := graph.Sends[i], graph.Sends[j]
+		return a.From+a.Site+a.Event < b.From+b.Site+b.Event
+	})
+	sort.Slice(graph.Unresolved, func(i, j int) bool {
+		a, b := graph.Unresolved[i], graph.Unresolved[j]
+		return a.From+a.Site < b.From+b.Site
+	})
 	sort.Slice(graph.Nodes, func(i, j int) bool { return graph.Nodes[i].ID < graph.Nodes[j].ID })
 	sort.Slice(graph.Edges, func(i, j int) bool {
 		a, b := graph.Edges[i], graph.Edges[j]
